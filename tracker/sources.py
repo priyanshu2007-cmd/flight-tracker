@@ -5,6 +5,7 @@ Statuses: ok, no-results, requires-authorization, rate-limited, blocked, tempora
 """
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.error
@@ -70,8 +71,17 @@ def _get_json(params: dict, opener=urllib.request.urlopen, tries: int = 3) -> tu
     return 0, {"error": "unreachable"}
 
 
-def _classify(code: int, data: dict) -> tuple[str, str | None]:
-    err = data.get("error")
+def _redact(text: str | None, secret: str = "") -> str | None:
+    if not text:
+        return text
+    out = re.sub(r"(api_key=)[^&\s\"']+", r"\1[REDACTED]", text, flags=re.IGNORECASE)
+    if secret:
+        out = out.replace(secret, "[REDACTED]")
+    return out
+
+
+def _classify(code: int, data: dict, secret: str = "") -> tuple[str, str | None]:
+    err = _redact(data.get("error"), secret)
     if code == 200 and not err:
         return "ok", None
     if err and "hasn't returned any results" in err:
@@ -168,7 +178,7 @@ def serpapi_fetch(t: Target, opener=urllib.request.urlopen) -> tuple[str, list[F
     code, data = _get_json({"engine": "google_flights", "departure_id": t.origin, "arrival_id": t.dest,
                             "outbound_date": t.date.isoformat(), "type": 2, "adults": 1, "travel_class": 1,
                             "currency": "INR", "hl": "en", "gl": "in", "api_key": key}, opener)
-    status, err = _classify(code, data)
+    status, err = _classify(code, data, key)
     if status != "ok":
         return status, [], err
     if (data.get("search_parameters") or {}).get("currency", "INR") != "INR":

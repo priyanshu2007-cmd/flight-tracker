@@ -574,3 +574,32 @@ def test_app_password_preferred_validated_and_falls_back(monkeypatch):
     assert isinstance(mailer.default_sender(), FakeOAuth)
     monkeypatch.delenv("GMAIL_APP_PASSWORD")
     assert isinstance(mailer.default_sender(), FakeOAuth)
+
+
+def test_security_redaction_and_workflow_hardening(con, monkeypatch, capsys):
+    # 1. SerpApi error redacts api_key query param and secret value
+    status, err = sources._classify(500, {"error": "failed https://serpapi.com/search.json?api_key=supersecret123&q=1"}, "supersecret123")
+    assert status == "temporarily-failed" and "supersecret123" not in err and "api_key=[REDACTED]" in err
+
+    # 2. Malformed app password warning never logs secret shape/length
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", "BadSecret123!")
+    monkeypatch.setattr(mailer, "GmailSender", lambda: "oauth")
+    mailer.default_sender()
+    out = capsys.readouterr().out
+    assert "BadSecret123!" not in out and "length " not in out and "lowercase " not in out
+
+    # 3. Mailer flush redacts tokens/secrets from stored alert errors
+    mailer.queue(con, "sec-test", "k", "deal", Decimal("7000"), None, "s", "b")
+    class BoomSender:
+        def send(self, s, b):
+            raise RuntimeError("failed Bearer ya29.secret_tok client_secret=abc123 BadSecret123!")
+    res = mailer.flush(con, sender=BoomSender())
+    assert res[0]["status"] == "failed"
+    for leaked in ("ya29.secret_tok", "abc123", "BadSecret123!"):
+        assert leaked not in res[0]["error"]
+
+    # 4. Workflow avoids direct input shell interpolation, token-in-URL push, and cleans secrets
+    wf = (ROOT / ".github/workflows/tracker.yml").read_text()
+    assert "python -m tracker ${{" not in wf
+    assert "x-access-token:${GH_TOKEN}@" not in wf
+    assert "rm -rf secrets" in wf

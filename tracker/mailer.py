@@ -103,7 +103,7 @@ class GmailSender:
                 if r.status_code == 200:
                     mid = r.json()["id"]
                     return {"status": self._delivery(mid), "id": mid, "error": None}
-                err, transient = f"HTTP {r.status_code}: {r.text[:200]}", r.status_code in (429, 500, 502, 503, 504)
+                err, transient = f"HTTP {r.status_code}: {_redact_error(r.text)[:200]}", r.status_code in (429, 500, 502, 503, 504)
             if not transient:
                 break
             time.sleep(2 ** attempt)
@@ -168,16 +168,31 @@ class ChainSender:
         return res
 
 
+_SECRET_PAT = re.compile(
+    r"(Bearer\s+[^\s\"']+|(?:api_key|access_token|refresh_token|client_secret|password)\s*[=:]\s*[^\s,\"'&]+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_error(text: str) -> str:
+    out = _SECRET_PAT.sub("[REDACTED]", text)
+    for env_name in ("GMAIL_APP_PASSWORD", "SERPAPI_API_KEY"):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            out = out.replace(val, "[REDACTED]")
+            compact = val.replace(" ", "")
+            if compact:
+                out = out.replace(compact, "[REDACTED]")
+    return out
+
+
 def default_sender():
     """App password first (long-lived), with the OAuth token as fallback. A malformed secret is ignored."""
     pw = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "")
     if not pw:
         return GmailSender()
     if not re.fullmatch(r"[a-z]{16}", pw):  # Google app passwords are exactly 16 lowercase letters
-        shape = f"length {len(pw)}, lowercase {sum(c.islower() and c.isascii() for c in pw)}, " \
-                f"uppercase {sum(c.isupper() for c in pw)}, digits {sum(c.isdigit() for c in pw)}, " \
-                f"other {sum(not (c.isalnum() and c.isascii()) for c in pw)}"  # shape only, never the value
-        print(f"warning: GMAIL_APP_PASSWORD is not a 16-letter app password ({shape}); ignoring it", flush=True)
+        print("warning: GMAIL_APP_PASSWORD is not a 16-letter app password; ignoring it", flush=True)
         return GmailSender()
     return ChainSender(lambda: SmtpSender(pw), GmailSender)  # failures are logged by ChainSender
 
@@ -203,7 +218,7 @@ def flush(con, sender=None, dry_run: bool = False) -> list[dict]:
                 sender = sender or default_sender()
                 res = sender.send(r["subject"], r["body"])
             except Exception as e:  # missing/expired token: keep the alert pending for the next run
-                res = {"status": "failed", "id": None, "error": f"auth: {type(e).__name__}: {str(e)[:150]}"}
+                res = {"status": "failed", "id": None, "error": f"auth: {type(e).__name__}: {_redact_error(str(e))[:150]}"}
         con.execute("UPDATE alerts SET status=?, provider_id=?, error=?, attempts=attempts+1, sent_at=? WHERE id=?",
                     (res["status"], res["id"], res["error"], now() if res["status"] in ("accepted", "delivered") else None,
                      r["id"]))

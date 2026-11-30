@@ -56,9 +56,20 @@ jobs:
 
       - name: Run tracker
         id: loop
+        env:
+          TRACKER_COMMAND: ${{ github.event.inputs.command || 'tick' }}
         run: |
-          uv run python -m tracker ${{ github.event.inputs.command || 'tick' }} | tee out.json
+          case "$TRACKER_COMMAND" in
+            tick|"tick --dry-run"|loop|check|"check --dry-run"|status-email|trial-start|test-email|simulate-drop|summary|flush) ;;
+            *) echo "invalid tracker command" >&2; exit 1 ;;
+          esac
+          # shellcheck disable=SC2086
+          uv run python -m tracker $TRACKER_COMMAND | tee out.json
           case "$TRACKER_DB" in *probe.db) uv run python -m tracker summary ;; esac
+
+      - name: Clean up secrets
+        if: always()
+        run: rm -rf secrets
 
       - name: Save database
         if: always()
@@ -69,7 +80,10 @@ jobs:
           mkdir -p /tmp/db && cp data/tracker.db /tmp/db/ && cd /tmp/db
           git init -q -b data && git add tracker.db
           git -c user.name=tracker -c user.email=tracker@users.noreply.github.com commit -qm "db $(date -u +%FT%TZ)"
-          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            push -qf "https://github.com/${GITHUB_REPOSITORY}.git" data
+          cd - >/dev/null && rm -rf /tmp/db
 
       - name: Backup database
         if: always() && hashFiles('data/tracker.db') != '' && !contains(github.event.inputs.command, 'dry-run')
